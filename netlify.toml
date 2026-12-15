@@ -1,0 +1,7 @@
+# The deployable app is the Vite frontend in ./frontend.
+# The build command installs its dependencies explicitly
+# (including dev dependencies such as vite) before running the build.
+[build]
+  base = "frontend"
+  command = "npm install --include=dev && npm run build"
+  publish = "dist"
