@@ -15,7 +15,6 @@ An intelligent full-stack EdTech web application that synthesizes custom, day-by
 ## 📖 Table of Contents
 - [Project Overview](#-project-overview)
 - [Key Features](#-key-features)
-- [Application Screenshots](#-application-screenshots)
 - [Technology Stack](#-technology-stack)
 - [System Architecture](#-system-architecture)
 - [Repository Structure](#-repository-structure)
@@ -31,7 +30,6 @@ An intelligent full-stack EdTech web application that synthesizes custom, day-by
 - [Testing & Quality Assurance](#-testing--quality-assurance)
 - [Development Status](#-development-status)
 - [Future Enhancements](#-future-enhancements)
-- [Contributing](#-contributing)
 - [License](#-license)
 
 ---
@@ -73,22 +71,6 @@ Each generated curriculum organizes learning into sequential phases, milestones,
 - **Stateless JWT Bearer Auth:** Secure user registration and login using HMAC-SHA512 signed tokens.
 - **Database Multi-Tenancy:** Hardened tenant isolation queries ensuring students cannot view, modify, or delete another student's goals or roadmaps.
 - **Rate Limiting:** Sliding-window defense against authentication brute-force, AI generation abuse, and link verification flooding.
-
----
-
-## 📸 Application Screenshots
-
-> *Screenshots can be added to [`docs/screenshots/`](docs/screenshots/) to display live previews.*
-
-| Student Dashboard | Interactive Roadmap |
-|:---:|:---:|
-| ![Student Dashboard](docs/screenshots/dashboard.png) | ![Interactive Roadmap](docs/screenshots/roadmap.png) |
-| *Real-time statistics, active goals, study streak* | *Day-by-day learning schedule and task checkboxes* |
-
-| Topics & Knowledge Calibration | Learning Preferences |
-|:---:|:---:|
-| ![Topics Knowledge](docs/screenshots/topics.png) | ![Learning Preferences](docs/screenshots/preferences.png) |
-| *Competency management and search filters* | *Interactive format, pace, and explanation selectors* |
 
 ---
 
@@ -176,13 +158,8 @@ For in-depth architectural specifications and sequence diagrams, refer to [**doc
 
 ```
 AI-Study-Planner/
-├── .agent/workflows/       # Agentic automation workflows
-├── .agents/                # Project agents and specialized skills
-├── .gemini/                # Gemini model configuration and integration rules
 ├── .github/workflows/      # GitHub Actions CI workflow (ci.yml)
-├── .gsd/                   # GSD development templates and reference specifications
 ├── .vscode/                # IDE editor settings
-├── adapters/               # Model-specific integration adapters
 ├── backend/                # Spring Boot 3.4.3 Java backend
 │   ├── src/main/java/      # REST API source code (controllers, entities, services)
 │   ├── src/main/resources/ # application.properties (CORS, Datasource, JWT)
@@ -198,20 +175,14 @@ AI-Study-Planner/
 ├── docs/                   # Architectural & technical documentation
 │   ├── architecture.md     # Component architecture and sequence flows
 │   ├── database-schema.md  # Entity definitions and Mermaid ER diagram
-│   ├── api-documentation.md# Complete REST API specification
-│   └── screenshots/        # Application interface previews
-├── scripts/                # Database migrations, test runners, and search scripts
+│   └── api-documentation.md# Complete REST API specification
+├── scripts/                # Database migrations and MySQL lifecycle scripts
 │   ├── *.sql               # Numbered, idempotent SQL migration scripts
 │   ├── start-mysql.ps1     # Starts local MySQL daemon
-│   ├── stop-mysql.ps1      # Gracefully stops MySQL daemon
-│   └── README.md           # Script directory documentation
+│   └── stop-mysql.ps1      # Gracefully stops MySQL daemon
 ├── .env.example            # Environment variables configuration template
 ├── .gitignore              # Repository git ignore configuration
-├── CONTRIBUTING.md         # Developer contribution guidelines
-├── GSD-STYLE.md            # Coding conventions and methodology
-├── PROJECT_RULES.md        # Canonical repository development rules
 ├── README.md               # Main project documentation (this file)
-├── VERSION                 # Current release version tag
 ├── dev.ps1                 # ⚡ One-command full-stack launcher
 ├── package.json            # Monorepo root npm helper scripts
 └── stop.ps1                # 🛑 One-command shutdown script
@@ -429,12 +400,6 @@ npm --prefix frontend run build
 - [ ] Multi-lingual roadmap generation (Spanish, French, Hindi, German).
 - [ ] Real-time study group collaboration and peer roadmaps sharing.
 - [ ] Native mobile companion application (React Native / Expo).
-
----
-
-## 🤝 Contributing
-
-Contributions, bug reports, and suggestions are welcome! Please read [**CONTRIBUTING.md**](CONTRIBUTING.md) for details on code style, branch naming conventions, and the pull request process.
 
 ---
 
