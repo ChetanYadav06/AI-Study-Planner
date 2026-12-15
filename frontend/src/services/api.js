@@ -256,7 +256,7 @@ export const submitTaskFeedback = async (roadmapId, taskId, rating) => {
 
 // AI Study Assistant Chatbot API
 export const sendAssistantChatMessage = async ({ message, topic, action, history }) => {
-  const response = await api.post('/ai/assistant/chat', { message, topic, action, history }, { timeout: 45000 });
+  const response = await api.post('/ai/assistant/chat', { message, topic, action, history }, { timeout: 60000 });
   return response.data;
 };
 

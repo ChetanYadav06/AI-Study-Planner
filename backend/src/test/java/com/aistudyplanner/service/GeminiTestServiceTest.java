@@ -171,5 +171,28 @@ class GeminiTestServiceTest {
         assertEquals("{\"topic\":\"Spring Boot\"}", json);
         mockServer.verify();
     }
+
+    @Test
+    void testFastFailoverOn503ToHealthyFallbackModel() {
+        GeminiTestService service = new GeminiTestService(
+                "test-api-key",
+                "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-flash-lite-latest",
+                restClientBuilder.build()
+        );
+
+        // Model 1 returns 503 Service Unavailable -> should fail over immediately without retry delay
+        mockServer.expect(requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+
+        // Model 2 succeeds immediately
+        mockServer.expect(requestTo("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"))
+                .andExpect(method(HttpMethod.POST))
+                .andRespond(withSuccess(createSuccessResponse("Tree definition from fallback"), MediaType.APPLICATION_JSON));
+
+        String answer = service.askGemini("Explain Tree Data Structure");
+        assertEquals("Tree definition from fallback", answer);
+        mockServer.verify();
+    }
 }
 

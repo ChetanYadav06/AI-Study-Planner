@@ -385,10 +385,11 @@ export const AiAssistantView = () => {
       );
     } catch (err) {
       console.error('Chat error:', err);
+      const errorDetail = err.response?.data?.message || err.message || 'Network error';
       const errorMessage = {
         id: `msg-ai-err-${Date.now()}`,
         role: 'assistant',
-        content: `⚠️ Sorry, I could not complete that request right now. (${err.message || 'Network error'}). Please try again.`,
+        content: `⚠️ Sorry, I could not complete that request right now. (${errorDetail}). Please try again.`,
         createdAt: new Date().toISOString()
       };
       setConversations((prev) =>

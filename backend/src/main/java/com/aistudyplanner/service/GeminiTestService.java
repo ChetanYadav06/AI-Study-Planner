@@ -34,7 +34,7 @@ public class GeminiTestService {
     @Autowired
     public GeminiTestService(
             @Value("${gemini.api.key:}") String apiKey,
-            @Value("${gemini.api.models:gemini-3.5-flash-lite,gemini-flash-lite-latest}") String modelsConfig) {
+            @Value("${gemini.api.models:gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-3.5-flash-lite,gemini-3-flash-preview}") String modelsConfig) {
         this(
             apiKey,
             modelsConfig,
@@ -81,6 +81,10 @@ public class GeminiTestService {
     }
 
     private String executeGeminiCall(String systemInstruction, String prompt, boolean jsonMode) {
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalStateException("Gemini API key is not configured.");
+        }
+
         Map<String, Object> requestBody = new java.util.HashMap<>();
         requestBody.put("contents", List.of(
             Map.of("parts", List.of(Map.of("text", prompt)))
@@ -99,16 +103,18 @@ public class GeminiTestService {
             ));
         }
 
-        // Build model queue: at most 3 models from configured models list
+        // Build model queue: at most 5 unique models from configured models list
         List<String> queue = new ArrayList<>();
         for (String m : configuredModels) {
-            if (queue.size() >= 3) break;
+            if (queue.size() >= 5) break;
             if (!queue.contains(m)) queue.add(m);
         }
 
         Exception lastException = null;
 
-        for (String currentModel : queue) {
+        for (int modelIdx = 0; modelIdx < queue.size(); modelIdx++) {
+            String currentModel = queue.get(modelIdx);
+            boolean hasNextModel = modelIdx < queue.size() - 1;
             log.info("Attempting Gemini request with model: {} (jsonMode: {})", currentModel, jsonMode);
 
             for (int attempt = 1; attempt <= 2; attempt++) {
@@ -147,6 +153,9 @@ public class GeminiTestService {
                 } catch (HttpClientErrorException.TooManyRequests e) {
                     lastException = e;
                     log.warn("Gemini model {} rate-limited (HTTP 429, attempt {}/2).", currentModel, attempt);
+                    if (hasNextModel) {
+                        break;
+                    }
                     if (attempt < 2) {
                         applyBackoff(attempt);
                     }
@@ -157,6 +166,10 @@ public class GeminiTestService {
                 } catch (HttpServerErrorException e) {
                     lastException = e;
                     log.warn("Gemini model {} returned server error {} (attempt {}/2).", currentModel, e.getStatusCode(), attempt);
+                    if (e.getStatusCode().value() == 503 && hasNextModel) {
+                        log.info("Model {} unavailable (503); failing over immediately to next fallback model.", currentModel);
+                        break;
+                    }
                     if (attempt < 2) {
                         applyBackoff(attempt);
                     }

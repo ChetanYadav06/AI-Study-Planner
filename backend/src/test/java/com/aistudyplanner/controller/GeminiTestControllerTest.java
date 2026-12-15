@@ -161,4 +161,20 @@ class GeminiTestControllerTest {
         assertFalse(reply.contains("Hope this helps!"));
         assertFalse(reply.contains("Let me know if you have any other questions!"));
     }
+
+    @Test
+    void testChatWithAssistantReturns503WhenAllModelsUnavailable() {
+        when(geminiTestService.askGemini(anyString(), anyString()))
+                .thenThrow(new IllegalStateException("All Gemini models failed. Last error: ServiceUnavailable"));
+
+        ResponseEntity<Map<String, String>> response = controller.chatWithAssistant(
+                null,
+                Map.of("message", "Explain Tree Data Structure")
+        );
+
+        assertEquals(503, response.getStatusCode().value());
+        assertNotNull(response.getBody());
+        assertEquals("AI_SERVICE_UNAVAILABLE", response.getBody().get("error"));
+        assertTrue(response.getBody().get("message").contains("temporary high demand"));
+    }
 }

@@ -3,6 +3,9 @@ package com.aistudyplanner.controller;
 
 import com.aistudyplanner.service.GeminiTestService;
 import com.aistudyplanner.util.TutorResponseSanitizer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -15,6 +18,8 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/ai")
 public class GeminiTestController {
+
+    private static final Logger log = LoggerFactory.getLogger(GeminiTestController.class);
 
     private final GeminiTestService geminiTestService;
 
@@ -29,10 +34,11 @@ public class GeminiTestController {
     @PostMapping("/assistant/chat")
     public ResponseEntity<Map<String, String>> chatWithAssistant(
             Authentication authentication,
-            @RequestBody Map<String, Object> body) {
-        String message = (String) body.get("message");
-        String topic = (String) body.get("topic");
-        String action = (String) body.get("action");
+            @RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> safeBody = body != null ? body : Map.of();
+        String message = safeBody.get("message") != null ? String.valueOf(safeBody.get("message")) : null;
+        String topic = safeBody.get("topic") != null ? String.valueOf(safeBody.get("topic")) : null;
+        String action = safeBody.get("action") != null ? String.valueOf(safeBody.get("action")) : null;
 
         StringBuilder sysInstruction = new StringBuilder();
         sysInstruction.append("You are an expert Academic AI Study Tutor.\n");
@@ -65,7 +71,7 @@ public class GeminiTestController {
         }
 
         // Conversation history handling
-        Object historyObj = body.get("history");
+        Object historyObj = safeBody.get("history");
         if (historyObj instanceof java.util.List<?> list && !list.isEmpty()) {
             userPrompt.append("\nRecent Conversation History:\n");
             int start = Math.max(0, list.size() - 6);
@@ -86,10 +92,19 @@ public class GeminiTestController {
         userPrompt.append("\nStudent Question:\n").append(message != null ? message.trim() : "Help me understand this topic.");
         userPrompt.append("\n\n(Important: Start directly with the answer on line 1. No greetings, introductions, or conversational filler.)");
 
-        String rawReply = geminiTestService.askGemini(sysInstruction.toString(), userPrompt.toString());
-        String cleanReply = TutorResponseSanitizer.sanitize(rawReply);
+        try {
+            String rawReply = geminiTestService.askGemini(sysInstruction.toString(), userPrompt.toString());
+            String cleanReply = TutorResponseSanitizer.sanitize(rawReply);
 
-        return ResponseEntity.ok(Map.of("reply", cleanReply));
+            return ResponseEntity.ok(Map.of("reply", cleanReply));
+        } catch (IllegalStateException ex) {
+            log.error("AI assistant request failed: {}", ex.getMessage());
+            String msg = ex.getMessage() != null && ex.getMessage().contains("not configured")
+                    ? "AI service is not configured. Please check the Gemini API key."
+                    : "The AI tutor is experiencing temporary high demand. Please try again in a few seconds.";
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(Map.of("error", "AI_SERVICE_UNAVAILABLE", "message", msg));
+        }
     }
 }
 
