@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Sparkles,
@@ -48,6 +48,16 @@ export const CreateGoalModal = ({ isOpen, onClose, onGoalCreated }) => {
   const [generationProgress, setGenerationProgress] = useState('');
   const [savedGoalId, setSavedGoalId] = useState(null);
   const [error, setError] = useState(null);
+  const pollIntervalRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+        pollIntervalRef.current = null;
+      }
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -65,37 +75,81 @@ export const CreateGoalModal = ({ isOpen, onClose, onGoalCreated }) => {
     : null;
 
   // Poll asynchronous roadmap generation job until completion
+
+  const formatGenerationError = (err) => {
+    if (err.errorCode === 'TIMEOUT') {
+      return 'The AI took too long. Try again or choose fewer days.';
+    }
+    if (err.errorCode === 'RATE_LIMITED' || err.response?.status === 429) {
+      return err.message || 'Roadmap generation limit reached. Please try again later.';
+    }
+    if (err.errorCode === 'AI_UNAVAILABLE') {
+      return 'AI service is temporarily unavailable. Please try again in a moment.';
+    }
+    if (err.errorCode === 'INVALID_PLAN') {
+      return err.message || 'Generated roadmap did not pass validation checks. Please retry.';
+    }
+    if (err.response?.status === 409) {
+      return 'A roadmap generation is already in progress for your account.';
+    }
+    if (err.code === 'ERR_NETWORK' || (!err.response && !err.errorCode)) {
+      return err.message || 'Network connection failed. Please check your connection and retry.';
+    }
+    return err.response?.data?.message || err.message || 'Roadmap generation failed. Please click Retry to try again.';
+  };
+
   const pollJobUntilComplete = (jobId) => {
     return new Promise((resolve, reject) => {
       let pollCount = 0;
+      let consecutiveErrors = 0;
+      if (pollIntervalRef.current) {
+        clearInterval(pollIntervalRef.current);
+      }
+
       const timer = setInterval(async () => {
         pollCount++;
         try {
           const job = await getRoadmapJobStatus(jobId);
+          consecutiveErrors = 0;
+
           if (job.phasesTotal > 0) {
-            setGenerationProgress(`Phase ${job.phasesDone} of ${job.phasesTotal}: ${job.message || 'Generating study tasks...'}`);
+            setGenerationProgress(
+              job.message || `Phase ${job.phasesDone} of ${job.phasesTotal}: Generating study tasks...`
+            );
           } else if (job.message) {
             setGenerationProgress(job.message);
           }
 
           if (job.state === 'DONE') {
             clearInterval(timer);
+            pollIntervalRef.current = null;
             resolve(job.result);
           } else if (job.state === 'FAILED') {
             clearInterval(timer);
-            reject(new Error(job.error || 'Roadmap generation failed. Please try again.'));
-          } else if (pollCount > 180) { // 3-minute timeout
+            pollIntervalRef.current = null;
+            const err = new Error(job.message || job.error || 'Roadmap generation failed. Please try again.');
+            err.errorCode = job.errorCode;
+            reject(err);
+          } else if (pollCount > 310) {
             clearInterval(timer);
-            reject(new Error('Roadmap generation timed out. Please try again.'));
+            pollIntervalRef.current = null;
+            const err = new Error('The AI took too long. Try again or choose fewer days.');
+            err.errorCode = 'TIMEOUT';
+            reject(err);
           }
         } catch (err) {
+          consecutiveErrors++;
           console.warn('Error polling roadmap job:', err);
-          if (pollCount > 10 && err.response?.status >= 500) {
+          const status = err.response?.status;
+          if (status === 401 || status === 403 || status === 404 || consecutiveErrors >= 5) {
             clearInterval(timer);
+            pollIntervalRef.current = null;
             reject(err);
           }
         }
       }, 1000);
+
+      pollIntervalRef.current = timer;
     });
   };
 
@@ -240,11 +294,7 @@ export const CreateGoalModal = ({ isOpen, onClose, onGoalCreated }) => {
       }
     } catch (err) {
       console.error('Roadmap generation failed:', err);
-      setError(
-        err.response?.data?.message ||
-        err.message ||
-        'Roadmap generation failed. Please click Retry to try again.'
-      );
+      setError(formatGenerationError(err));
     } finally {
       setLoading(false);
       setGenerationProgress('');
@@ -256,7 +306,7 @@ export const CreateGoalModal = ({ isOpen, onClose, onGoalCreated }) => {
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-      onClick={onClose}
+      onClick={() => { if (!loading) onClose(); }}
     >
       <div
         className="bg-surface-1 rounded-2xl max-w-lg w-full border border-border shadow-2xl relative overflow-hidden"

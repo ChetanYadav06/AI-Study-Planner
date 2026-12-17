@@ -228,11 +228,21 @@ class RoadmapJobServiceTest {
             }
             """;
 
-        when(geminiTestService.askGeminiJson(anyString()))
-                .thenReturn(outlineResponse) // Call 1: Outline
-                .thenReturn(phase1Tasks)     // Call 2: Phase 1
-                .thenReturn(phase2Tasks)     // Call 3: Phase 2
-                .thenReturn("{ \"offTopicDays\": [] }"); // Call 4: AI Reviewer
+        when(geminiTestService.askGeminiJson(anyString())).thenAnswer(invocation -> {
+            String prompt = invocation.getArgument(0, String.class);
+            if (prompt.contains("[TARGET PHASE]")) {
+                if (prompt.contains("- Phase 1:")) {
+                    return phase1Tasks;
+                }
+                if (prompt.contains("- Phase 2:")) {
+                    return phase2Tasks;
+                }
+            }
+            if (prompt.contains("curriculum auditor")) {
+                return "{ \"offTopicDays\": [] }";
+            }
+            return outlineResponse;
+        });
 
         RoadmapRequest request = new RoadmapRequest();
         request.setTopic("Modern Frontend Development");

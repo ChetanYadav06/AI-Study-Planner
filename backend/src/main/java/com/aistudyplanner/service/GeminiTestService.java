@@ -1,6 +1,7 @@
 package com.aistudyplanner.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -12,6 +13,7 @@ import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -30,6 +32,7 @@ public class GeminiTestService {
     private final RestClient restClient;
     private final String apiKey;
     private final List<String> configuredModels;
+    private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
     public GeminiTestService(
@@ -55,8 +58,8 @@ public class GeminiTestService {
 
     private static SimpleClientHttpRequestFactory createDefaultRequestFactory() {
         SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
-        requestFactory.setConnectTimeout(Duration.ofSeconds(10));
-        requestFactory.setReadTimeout(Duration.ofSeconds(35));
+        requestFactory.setConnectTimeout(Duration.ofSeconds(8));
+        requestFactory.setReadTimeout(Duration.ofSeconds(25));
         return requestFactory;
     }
 
@@ -119,19 +122,21 @@ public class GeminiTestService {
 
             for (int attempt = 1; attempt <= 2; attempt++) {
                 try {
-                    JsonNode response = restClient.post()
+                    String rawBody = restClient.post()
                         .uri("https://generativelanguage.googleapis.com/v1beta/models/"
                                 + currentModel + ":generateContent")
                         .header("x-goog-api-key", apiKey)
                         .contentType(MediaType.APPLICATION_JSON)
+                        .accept(MediaType.APPLICATION_JSON)
                         .body(requestBody)
                         .retrieve()
-                        .body(JsonNode.class);
+                        .body(String.class);
 
-                    if (response == null) {
+                    if (rawBody == null || rawBody.isBlank()) {
                         throw new IllegalStateException("Gemini returned an empty response body.");
                     }
 
+                    JsonNode response = objectMapper.readTree(rawBody);
                     JsonNode parts = response.at("/candidates/0/content/parts");
                     StringBuilder sb = new StringBuilder();
                     if (parts.isArray()) {
@@ -176,6 +181,19 @@ public class GeminiTestService {
                 } catch (ResourceAccessException e) {
                     lastException = e;
                     log.warn("Gemini network timeout / access error with model {} (attempt {}/2).", currentModel, attempt);
+                    if (hasNextModel) {
+                        log.info("Model {} timed out; failing over immediately to next fallback model.", currentModel);
+                        break;
+                    }
+                    if (attempt < 2) {
+                        applyBackoff(attempt);
+                    }
+                } catch (RestClientException | com.fasterxml.jackson.core.JsonProcessingException | IllegalStateException e) {
+                    lastException = e;
+                    log.warn("Gemini response extraction/parsing issue with model {} (attempt {}/2): {}", currentModel, attempt, e.getMessage());
+                    if (hasNextModel) {
+                        break;
+                    }
                     if (attempt < 2) {
                         applyBackoff(attempt);
                     }

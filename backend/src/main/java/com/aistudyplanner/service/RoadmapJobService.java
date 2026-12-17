@@ -95,7 +95,21 @@ public class RoadmapJobService {
         }
         cleanupExpiredJobs();
 
-        // 1. One active job per user
+        // 1. One active job per user (expire stalled jobs past configured timeout + 15s)
+        Instant staleCutoff = Instant.now().minusSeconds(Math.max(60, timeoutSeconds + 15L));
+        jobStore.values().stream()
+                .filter(j -> j.getUserEmail().equalsIgnoreCase(userEmail)
+                        && (j.getState() == RoadmapJobResponse.State.QUEUED || j.getState() == RoadmapJobResponse.State.RUNNING)
+                        && j.getCreatedAt().isBefore(staleCutoff))
+                .forEach(j -> {
+                    j.setState(RoadmapJobResponse.State.FAILED);
+                    j.setErrorCode("TIMEOUT");
+                    j.setMessage("The AI took too long. Try again or choose fewer days.");
+                    if (j.getFuture() != null) {
+                        j.getFuture().cancel(true);
+                    }
+                });
+
         boolean hasActive = jobStore.values().stream()
                 .anyMatch(j -> j.getUserEmail().equalsIgnoreCase(userEmail) &&
                         (j.getState() == RoadmapJobResponse.State.QUEUED || j.getState() == RoadmapJobResponse.State.RUNNING));
@@ -103,10 +117,10 @@ public class RoadmapJobService {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "A roadmap generation is already in progress for your account.");
         }
 
-        // 2. Existing generation rate limit (5 per hour)
+        // 2. Existing generation rate limit (15 per hour)
         String rateLimitKey = "roadmap_gen:" + userEmail.trim().toLowerCase();
-        if (!rateLimiter.tryAcquire(rateLimitKey, 5, 3600)) {
-            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Roadmap generation limit reached (maximum 5 per hour). Please try again later.");
+        if (!rateLimiter.tryAcquire(rateLimitKey, 15, 3600)) {
+            throw new ResponseStatusException(HttpStatus.TOO_MANY_REQUESTS, "Roadmap generation limit reached (maximum 15 per hour). Please try again later.");
         }
 
         // 3. Register queued job
@@ -138,26 +152,31 @@ public class RoadmapJobService {
                 job.setResult(response);
                 job.setState(RoadmapJobResponse.State.DONE);
                 job.setMessage("Roadmap generation completed successfully.");
-            } catch (RoadmapGenerationException e) {
-                job.setState(RoadmapJobResponse.State.FAILED);
-                if (e.getMessage() != null && (e.getMessage().contains("time budget") || e.getMessage().contains("timed out"))) {
-                    job.setErrorCode("TIMEOUT");
-                    job.setMessage("The AI took too long. Try again or choose fewer days.");
-                } else if (e.getStatus() == HttpStatus.TOO_MANY_REQUESTS) {
-                    job.setErrorCode("RATE_LIMITED");
-                    job.setMessage("Roadmap generation limit reached (maximum 5 per hour). Please try again later.");
-                } else if (e.getStatus() == HttpStatus.UNPROCESSABLE_ENTITY) {
-                    job.setErrorCode("INVALID_PLAN");
-                    job.setMessage(e.getMessage() != null ? e.getMessage() : "Generated roadmap did not pass validation checks. Please retry.");
+            } catch (Throwable ex) {
+                Throwable root = (ex instanceof CompletionException || ex instanceof ExecutionException) && ex.getCause() != null
+                        ? ex.getCause()
+                        : ex;
+                if (root instanceof RoadmapGenerationException e) {
+                    job.setState(RoadmapJobResponse.State.FAILED);
+                    if (e.getMessage() != null && (e.getMessage().contains("time budget") || e.getMessage().contains("timed out"))) {
+                        job.setErrorCode("TIMEOUT");
+                        job.setMessage("The AI took too long. Try again or choose fewer days.");
+                    } else if (e.getStatus() == HttpStatus.TOO_MANY_REQUESTS) {
+                        job.setErrorCode("RATE_LIMITED");
+                        job.setMessage("Roadmap generation limit reached. Please try again later.");
+                    } else if (e.getStatus() == HttpStatus.UNPROCESSABLE_ENTITY) {
+                        job.setErrorCode("INVALID_PLAN");
+                        job.setMessage(e.getMessage() != null ? e.getMessage() : "Generated roadmap did not pass validation checks. Please retry.");
+                    } else {
+                        job.setErrorCode("AI_UNAVAILABLE");
+                        job.setMessage("AI service is temporarily unavailable. Please try again later.");
+                    }
                 } else {
-                    job.setErrorCode("AI_UNAVAILABLE");
-                    job.setMessage("AI service is temporarily unavailable. Please try again later.");
+                    log.error("Roadmap generation failed for job {}: {}", jobId, root.getMessage());
+                    job.setState(RoadmapJobResponse.State.FAILED);
+                    job.setErrorCode("INVALID_PLAN");
+                    job.setMessage("Generated roadmap did not pass validation checks. Please retry.");
                 }
-            } catch (Exception e) {
-                log.error("Roadmap generation failed for job {}: {}", jobId, e.getMessage());
-                job.setState(RoadmapJobResponse.State.FAILED);
-                job.setErrorCode("INVALID_PLAN");
-                job.setMessage("Generated roadmap did not pass validation checks. Please retry.");
             }
         }, executorService);
 

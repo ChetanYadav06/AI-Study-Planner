@@ -78,10 +78,15 @@ public class SavedRoadmapService {
             roadmap = roadmapRepository.findByGoalIdAndUserEmail(request.getGoalId(), email).orElse(null);
         }
 
+        String safeTitle = request.getTitle() != null ? request.getTitle().trim() : "Study Roadmap";
+        if (safeTitle.length() > 200) safeTitle = safeTitle.substring(0, 200);
+        String safeTopic = request.getTopic() != null ? request.getTopic().trim() : safeTitle;
+        if (safeTopic.length() > 150) safeTopic = safeTopic.substring(0, 150);
+
         if (roadmap != null) {
             // Update existing roadmap in-place instead of creating a duplicate
-            roadmap.setTitle(request.getTitle().trim());
-            roadmap.setTopic(request.getTopic().trim());
+            roadmap.setTitle(safeTitle);
+            roadmap.setTopic(safeTopic);
             roadmap.setSkillLevel(request.getSkillLevel());
             roadmap.setTargetDays(request.getTargetDays());
             roadmap.setHoursPerDay(request.getHoursPerDay());
@@ -92,8 +97,8 @@ public class SavedRoadmapService {
         } else {
             roadmap = new SavedRoadmap(
                     user,
-                    request.getTitle().trim(),
-                    request.getTopic().trim(),
+                    safeTitle,
+                    safeTopic,
                     request.getSkillLevel(),
                     request.getTargetDays(),
                     request.getHoursPerDay(),

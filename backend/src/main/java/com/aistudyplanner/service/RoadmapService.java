@@ -20,6 +20,8 @@ import org.springframework.stereotype.Service;
 
 import java.net.URI;
 import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Service
 public class RoadmapService {
@@ -32,6 +34,11 @@ public class RoadmapService {
     private final StudentProfileRepository profileRepository;
     private final StudentTopicKnowledgeRepository topicKnowledgeRepository;
     private final int timeoutSeconds;
+    private final ExecutorService phaseExecutor = Executors.newFixedThreadPool(3, r -> {
+        Thread t = new Thread(r, "roadmap-phase-worker");
+        t.setDaemon(true);
+        return t;
+    });
     public static final Set<String> DEFAULT_ALLOWED_HOSTS = Set.of(
             "docs.python.org", "pytorch.org", "huggingface.co", "ai.google.dev",
             "developer.mozilla.org", "spring.io", "docs.oracle.com", "scikit-learn.org",
@@ -225,36 +232,78 @@ public class RoadmapService {
             );
         }
 
-        // Per-phase daily tasks generation
+        // Per-phase daily tasks generation (parallelized across phases for fast turnaround)
         List<WeeklyPhase> phases = candidate.getPhases();
         int phasesTotal = phases.size();
         reconcilePhaseDurations(phases, request.getTargetDays());
 
-        int currentStartDay = 1;
+        int[] startDays = new int[phasesTotal];
+        int[] endDays = new int[phasesTotal];
+        int runningDay = 1;
         for (int i = 0; i < phasesTotal; i++) {
-            WeeklyPhase phase = phases.get(i);
-            int phaseDuration = phase.getDurationDays();
-            int phaseEndDay = currentStartDay + phaseDuration - 1;
+            int phaseDuration = phases.get(i).getDurationDays();
+            startDays[i] = runningDay;
+            endDays[i] = runningDay + phaseDuration - 1;
+            runningDay = endDays[i] + 1;
+        }
 
-            if (callback != null) {
-                callback.onProgress(i, phasesTotal, String.format("Phase %d of %d: %s", (i + 1), phasesTotal, phase.getPhaseTitle()));
+        if (callback != null) {
+            callback.onProgress(0, phasesTotal,
+                    phasesTotal == 1
+                            ? String.format("Phase 1 of 1: %s", phases.get(0).getPhaseTitle())
+                            : String.format("Generating all %d phases in parallel...", phasesTotal));
+        }
+
+        AtomicInteger completedCount = new AtomicInteger(0);
+        List<CompletableFuture<Void>> phaseFutures = new ArrayList<>(phasesTotal);
+        final RoadmapResponse outlineCandidate = candidate;
+        final StudentProfile effectiveProfile = profile;
+        final List<StudentTopicKnowledge> effectiveSkills = skills;
+
+        for (int i = 0; i < phasesTotal; i++) {
+            final WeeklyPhase phase = phases.get(i);
+            final int startDay = startDays[i];
+            final int endDay = endDays[i];
+            final List<String> prevPhaseTopics = getPreviousPhaseTopics(phases, i);
+
+            CompletableFuture<Void> future = CompletableFuture.runAsync(() -> {
+                List<DailyTask> phaseTasks = generatePhaseTasksWithRetry(
+                        request, outlineCandidate, phase, startDay, endDay, prevPhaseTopics, effectiveProfile, effectiveSkills, deadlineMillis
+                );
+                phase.setDailyTasks(phaseTasks);
+                int done = completedCount.incrementAndGet();
+                if (callback != null) {
+                    callback.onProgress(done, phasesTotal,
+                            done < phasesTotal
+                                    ? String.format("Completed %d of %d phases (%s)", done, phasesTotal, phase.getPhaseTitle())
+                                    : "Finalizing and validating study plan...");
+                }
+            }, phaseExecutor);
+            phaseFutures.add(future);
+        }
+
+        try {
+            CompletableFuture.allOf(phaseFutures.toArray(new CompletableFuture[0])).join();
+        } catch (CompletionException ce) {
+            Throwable cause = ce.getCause() != null ? ce.getCause() : ce;
+            if (cause instanceof RoadmapGenerationException rge) {
+                throw rge;
             }
-
-            List<String> prevTaskTitles = getPreviousTaskTitles(phases, i);
-            List<DailyTask> phaseTasks = generatePhaseTasksWithRetry(
-                    request, candidate, phase, currentStartDay, phaseEndDay, prevTaskTitles, profile, skills, deadlineMillis
+            throw new RoadmapGenerationException(
+                    HttpStatus.BAD_GATEWAY,
+                    "Roadmap phase generation failed: " + cause.getMessage(),
+                    cause
             );
-            phase.setDailyTasks(phaseTasks);
-
-            currentStartDay = phaseEndDay + 1;
         }
 
         populateResponseMetadata(candidate, request, rawOutlineResponse);
 
         // Whole-roadmap validation
         List<String> errors = new ArrayList<>(roadmapValidator.validate(candidate, request));
-        List<String> offTopicWarnings = reviewRelevanceWithAI(candidate, request);
-        if (!offTopicWarnings.isEmpty()) errors.addAll(offTopicWarnings);
+        if (errors.isEmpty() && (deadlineMillis - System.currentTimeMillis()) > 20_000L) {
+            List<String> offTopicWarnings = reviewRelevanceWithAI(candidate, request);
+            if (!offTopicWarnings.isEmpty()) errors.addAll(offTopicWarnings);
+        }
 
         if (!errors.isEmpty()) {
             log.warn("Full assembled roadmap validation failed with {} errors: {}", errors.size(), errors);
@@ -273,8 +322,10 @@ public class RoadmapService {
                 populateResponseMetadata(candidate, request, rawOutlineResponse);
 
                 errors = new ArrayList<>(roadmapValidator.validate(candidate, request));
-                offTopicWarnings = reviewRelevanceWithAI(candidate, request);
-                if (!offTopicWarnings.isEmpty()) errors.addAll(offTopicWarnings);
+                if (errors.isEmpty() && (deadlineMillis - System.currentTimeMillis()) > 20_000L) {
+                    List<String> retryOffTopic = reviewRelevanceWithAI(candidate, request);
+                    if (!retryOffTopic.isEmpty()) errors.addAll(retryOffTopic);
+                }
             }
 
             if (!errors.isEmpty()) {
@@ -327,19 +378,25 @@ public class RoadmapService {
         }
     }
 
-    private List<String> getPreviousTaskTitles(List<WeeklyPhase> phases, int currentIndex) {
-        List<String> titles = new ArrayList<>();
+    private List<String> getPreviousPhaseTopics(List<WeeklyPhase> phases, int currentIndex) {
+        List<String> items = new ArrayList<>();
         if (currentIndex > 0) {
             WeeklyPhase prev = phases.get(currentIndex - 1);
-            if (prev.getDailyTasks() != null) {
+            if (prev.getDailyTasks() != null && !prev.getDailyTasks().isEmpty()) {
                 int size = prev.getDailyTasks().size();
                 int from = Math.max(0, size - 3);
                 for (int i = from; i < size; i++) {
-                    titles.add(prev.getDailyTasks().get(i).getTitle());
+                    items.add(prev.getDailyTasks().get(i).getTitle());
                 }
+            } else if (prev.getTopics() != null) {
+                items.addAll(prev.getTopics());
             }
         }
-        return titles;
+        return items;
+    }
+
+    private List<String> getPreviousTaskTitles(List<WeeklyPhase> phases, int currentIndex) {
+        return getPreviousPhaseTopics(phases, currentIndex);
     }
 
     private List<DailyTask> generatePhaseTasksWithRetry(
@@ -439,7 +496,8 @@ public class RoadmapService {
             if (t.getDescription() == null || t.getDescription().isBlank()) {
                 errors.add(String.format("Day %d task missing description.", t.getDayNumber()));
             }
-            String act = t.getActivityType() != null ? t.getActivityType().trim().toUpperCase() : "";
+            String act = normalizeActivityType(t.getActivityType());
+            t.setActivityType(act);
             if (!RoadmapValidator.ALLOWED_ACTIVITY_TYPES.contains(act)) {
                 errors.add(String.format("Day %d has invalid activityType '%s'. Allowed: %s", t.getDayNumber(), act, RoadmapValidator.ALLOWED_ACTIVITY_TYPES));
             } else {
@@ -601,7 +659,7 @@ public class RoadmapService {
             %s
 
             [OUTLINE ARCHITECTURE RULES]
-            1. Partition the total %d days across sequential phases. The sum of 'durationDays' across all phases MUST equal EXACTLY %d.
+            1. Partition the total %d days across sequential phases of roughly 4 to 8 days each (keep each phase <= 10 days when Target Duration > 10). The sum of 'durationDays' across all phases MUST equal EXACTLY %d.
             2. For each phase, provide 'phaseNumber', 'phaseTitle', 'durationDays', 'topics' (2-5 strings), 'subtopics', 'milestones', 'practicalExercises', and 'assessment'.
             3. Do NOT include 'dailyTasks' in this outline response. Daily tasks will be generated in subsequent phase-specific calls.
 
@@ -728,7 +786,8 @@ public class RoadmapService {
         }
         prompt.append(String.format("6. For each task, set 'estimatedMinutes' within daily budget (45 up to %d minutes).\n", dailyMinutes));
         int nTopics = Math.min(5, Math.max(2, (int) Math.round((double) dailyMinutes / 30.0)));
-        prompt.append(String.format("7. Each daily task MUST include a 'topics' array with EXACTLY %d distinct topics. Each topic object must have 'title' (3 to 60 characters) and 'summary' (10 to 160 characters) explaining the concept.\n", nTopics));
+        prompt.append(String.format("7. Each daily task MUST include a 'topics' array with EXACTLY %d distinct topics. Each topic object must have 'title' (5 to 50 characters) and 'summary' (15 to 140 characters) explaining the concept.\n", nTopics));
+        prompt.append("8. Make every task 'title' specific to this phase's focus topics so task titles stay unique across the whole roadmap.\n");
 
         prompt.append("\n[JSON SCHEMA REQUIREMENT]\n");
         prompt.append("Return a single JSON object conforming strictly to this format:\n");
@@ -741,10 +800,9 @@ public class RoadmapService {
         prompt.append(String.format("      \"estimatedMinutes\": %d,\n", dailyMinutes));
         prompt.append("      \"activityType\": \"STUDY\",\n");
         prompt.append("      \"topics\": [\n");
-        prompt.append("        {\"title\": \"Core Topic Title\", \"summary\": \"Specific explanation of the core concept (10-160 characters).\"}\n");
+        prompt.append("        {\"title\": \"Core Topic Title\", \"summary\": \"Concise explanation of the core concept (15-140 characters).\"}\n");
         prompt.append("      ],\n");
         prompt.append("      \"learningObjectives\": [\"Objective 1\", \"Objective 2\"],\n");
-        prompt.append("      \"subtopics\": [\"Subtopic 1\", \"Subtopic 2\"],\n");
         prompt.append("      \"conceptExplanation\": \"Short 1-2 sentence core concept summary\",\n");
         prompt.append("      \"practiceTasks\": [\"Actionable coding or hands-on practice step\"],\n");
         prompt.append("      \"quizQuestion\": \"Self-assessment check question\"\n");
@@ -1061,9 +1119,28 @@ public class RoadmapService {
         }
 
         if (response.getPhases() != null) {
+            Set<String> seenTaskTitles = new HashSet<>();
+            int nTopicsTarget = Math.min(5, Math.max(2, (int) Math.round((double) targetDailyMinutes / 30.0)));
+            int minTopics = Math.max(2, nTopicsTarget - 1);
+            int maxTopics = Math.min(5, nTopicsTarget + 1);
+
             for (WeeklyPhase phase : response.getPhases()) {
                 if (phase.getDailyTasks() != null) {
                     for (DailyTask task : phase.getDailyTasks()) {
+                        String normalizedAct = normalizeActivityType(task.getActivityType());
+                        if (RoadmapValidator.ALLOWED_ACTIVITY_TYPES.contains(normalizedAct)) {
+                            task.setActivityType(normalizedAct);
+                        }
+
+                        if (task.getTitle() != null && !task.getTitle().isBlank()) {
+                            String trimmedTitle = task.getTitle().trim();
+                            if (!seenTaskTitles.add(trimmedTitle.toLowerCase())) {
+                                trimmedTitle = trimmedTitle + " (Day " + task.getDayNumber() + ")";
+                                seenTaskTitles.add(trimmedTitle.toLowerCase());
+                            }
+                            task.setTitle(trimmedTitle);
+                        }
+
                         int minutes = task.getEstimatedMinutes();
                         // If missing, non-positive, or exceeding daily tolerance, calibrate deterministically
                         if (minutes <= 0 || minutes > (targetDailyMinutes * RoadmapValidator.DAILY_MINUTES_TOLERANCE_RATIO)) {
@@ -1076,20 +1153,25 @@ public class RoadmapService {
                             task.setEstimatedMinutes(Math.min(calibrated, targetDailyMinutes));
                         }
 
-                        // Derive subtopics from topics if topics present (Sub-step 7B)
+                        // Sanitize topics & derive subtopics from topics if topics present (Sub-step 7B)
                         if (task.getTopics() != null && !task.getTopics().isEmpty()) {
-                            task.setSubtopics(task.getTopics().stream()
-                                    .map(DailyTopic::getTitle)
-                                    .filter(Objects::nonNull)
-                                    .toList());
-                            int tIdx = 0;
-                            for (DailyTopic dt : task.getTopics()) {
-                                if (dt.getId() == null || dt.getId().isBlank()) {
-                                    dt.setId("day-" + task.getDayNumber() + "-topic-" + tIdx);
+                            List<DailyTopic> sanitizedTopics = sanitizeDailyTopics(task, minTopics, maxTopics);
+                            task.setTopics(sanitizedTopics);
+                            if (sanitizedTopics != null && !sanitizedTopics.isEmpty()) {
+                                task.setSubtopics(sanitizedTopics.stream()
+                                        .map(DailyTopic::getTitle)
+                                        .filter(Objects::nonNull)
+                                        .toList());
+                                int tIdx = 0;
+                                for (DailyTopic dt : sanitizedTopics) {
+                                    if (dt.getId() == null || dt.getId().isBlank()) {
+                                        dt.setId("day-" + task.getDayNumber() + "-topic-" + tIdx);
+                                    }
+                                    tIdx++;
                                 }
-                                tIdx++;
                             }
-                        } else if (task.getSubtopics() == null) {
+                        }
+                        if (task.getSubtopics() == null) {
                             task.setSubtopics(new ArrayList<>());
                         }
                         if (task.getLearningObjectives() == null) {
@@ -1128,6 +1210,80 @@ public class RoadmapService {
                 response.setResources(legacyResources);
             }
         }
+    }
+
+    private String normalizeActivityType(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return "STUDY";
+        }
+        String norm = raw.trim().toUpperCase().replace('-', '_').replace(' ', '_');
+        if (RoadmapValidator.ALLOWED_ACTIVITY_TYPES.contains(norm)) {
+            return norm;
+        }
+        return switch (norm) {
+            case "CODING", "CODE", "PROGRAMMING", "HANDS_ON", "IMPLEMENTATION" -> "CODING_PRACTICE";
+            case "EXERCISE", "EXERCISES", "LAB", "DRILL", "WORKSHOP" -> "PRACTICE";
+            case "CAPSTONE", "MINI_PROJECT", "BUILD" -> "PROJECT";
+            case "REVISION", "RECAP" -> "REVIEW";
+            case "TEST", "EXAM", "EVALUATION" -> "ASSESSMENT";
+            case "READING", "LECTURE", "THEORY", "CONCEPT", "LEARN" -> "STUDY";
+            default -> raw.trim().toUpperCase();
+        };
+    }
+
+    private List<DailyTopic> sanitizeDailyTopics(DailyTask task, int minTopics, int maxTopics) {
+        List<DailyTopic> raw = task.getTopics();
+        if (raw == null || raw.isEmpty()) {
+            return raw;
+        }
+
+        List<DailyTopic> cleaned = new ArrayList<>();
+        Set<String> seenTitles = new HashSet<>();
+
+        for (int i = 0; i < raw.size() && cleaned.size() < maxTopics; i++) {
+            DailyTopic dt = raw.get(i);
+            if (dt == null) continue;
+
+            String title = dt.getTitle() != null ? dt.getTitle().trim() : "";
+            if (title.length() < 3) {
+                title = "Topic " + (i + 1) + " Overview";
+            }
+            if (title.length() > 60) {
+                title = clampLength(title, 60);
+            }
+            if (!seenTitles.add(title.toLowerCase())) {
+                continue;
+            }
+
+            String summary = dt.getSummary() != null ? dt.getSummary().trim() : "";
+            if (summary.length() < 10) {
+                summary = "Core principles and practical application of " + title + ".";
+            }
+            if (summary.length() > 160) {
+                summary = clampLength(summary, 160);
+            }
+
+            DailyTopic copy = new DailyTopic(dt.getId(), title, summary, dt.getExpanded());
+            copy.setMinutes(dt.getMinutes());
+            cleaned.add(copy);
+        }
+
+        if (cleaned.size() < minTopics) {
+            return null; // Let subtopics/title fallback handle safely rather than failing validator count bounds
+        }
+        return cleaned;
+    }
+
+    private String clampLength(String text, int maxLen) {
+        if (text == null || text.length() <= maxLen) {
+            return text;
+        }
+        int limit = Math.max(3, maxLen - 3);
+        int lastSpace = text.lastIndexOf(' ', limit);
+        if (lastSpace > limit / 2) {
+            return text.substring(0, lastSpace).trim() + "...";
+        }
+        return text.substring(0, limit).trim() + "...";
     }
 
     public boolean isAllowedUrl(String url) {
